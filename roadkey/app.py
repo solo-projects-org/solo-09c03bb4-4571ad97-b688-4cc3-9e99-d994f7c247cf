@@ -4,8 +4,8 @@ import csv
 import io
 import os
 
-from flask import (Flask, flash, redirect, render_template, request,
-                   send_from_directory, url_for)
+from flask import (Flask, flash, jsonify, redirect, render_template,
+                   request, send_from_directory, url_for)
 
 from . import db, keys
 
@@ -40,10 +40,12 @@ def create_app(test_config=None):
     @app.get("/guide")
     def guide():
         stations = db.list_stations()
-        demo = next((s for s in stations if s["name"].startswith("示例站")), None)
+        demo = next((s for s in stations if s["name"].startswith("示例站·道路验收")),
+                    None)
         if demo is None:
-            demo = stations[0] if stations else None
-        return render_template("guide.html", demo=demo)
+            demo = next((s for s in stations if s["name"].startswith("示例站")), None)
+        chain = next((s for s in stations if s["name"] == db.CHAIN_STATION_NAME), None)
+        return render_template("guide.html", demo=demo, chain=chain)
 
     @app.post("/stations")
     def create_station():
@@ -246,10 +248,51 @@ def create_app(test_config=None):
         columns = active["columns"] if active else []
         problems = db.key_problems(station_id, columns) if columns else []
         records = db.collect_rows(station_id)
+        public_problems = [db.public_problem(problem) for problem in problems]
+        boot_state = {
+            "version": db.current_version(station_id),
+            "key": ({"id": active["id"], "columns": columns} if active else None),
+            "problems": public_problems,
+        }
         return render_template(
             "rows.html", station=station, active=active,
-            problems=problems, records=records,
+            problems=public_problems, records=records, boot_state=boot_state,
         )
+
+    @app.get("/station/<int:station_id>/rows/state")
+    def rows_state(station_id):
+        """Full fresh state for the explicit 刷新 button (drafts stay in DOM)."""
+        if db.get_station(station_id) is None:
+            return jsonify({"ok": False, "error": "站点不存在"}), 404
+        try:
+            state = db.rows_state(station_id)
+        except db.CellError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), exc.status
+        return jsonify({"ok": True, **state})
+
+    @app.post("/station/<int:station_id>/rows/cell")
+    def save_row_cell(station_id):
+        """Save one inline cell; returns the affected counterexample patch."""
+        if db.get_station(station_id) is None:
+            return jsonify({"ok": False, "error": "站点不存在"}), 404
+        if request.is_json:
+            payload = request.get_json(silent=True) or {}
+        else:
+            payload = request.form
+        try:
+            result = db.save_row_cell(
+                station_id,
+                payload.get("row_id"),
+                payload.get("column", ""),
+                payload.get("value", ""),
+                base_version=payload.get("base_version"),
+                base_key_id=payload.get("base_key_id"),
+            )
+        except db.CellError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), exc.status
+        except (TypeError, ValueError) as exc:
+            return jsonify({"ok": False, "error": "请求参数有误：%s" % exc}), 400
+        return jsonify(result)
 
     @app.post("/station/<int:station_id>/row/<int:row_id>/edit")
     def edit_row(station_id, row_id):
@@ -263,7 +306,7 @@ def create_app(test_config=None):
         except ValueError as exc:
             flash(str(exc), "error")
         else:
-            flash("已修改行 %s 的 %s；生效键与供数范围未动，请按需复验。" % (
+            flash("已修改行 %s 的 %s；生效键与供数范围未动，行表反例已可在本页即时刷新。" % (
                 row_id, column), "ok")
         return redirect(url_for("rows", station_id=station_id))
 

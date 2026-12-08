@@ -12,6 +12,7 @@
     <p>在库 {{ station.released }} 行 · 待核 {{ station.pending }} 行</p>
     <p>生效键：{% if station.active %}<code>{{ station.active.columns|join(' + ') }}</code>{% else %}<em>未定</em>{% endif %}</p>
     <p><a class="button" href="{{ url_for('key_lab', station_id=station.id) }}">定键工作台</a>
+       <a class="button ghost" href="{{ url_for('rows', station_id=station.id) }}">行表改格</a>
        <a class="button ghost" href="{{ url_for('query', station_id=station.id) }}">按键查询</a></p>
   </article>
 {% else %}
@@ -35,5 +36,12 @@
   <li><a href="{{ url_for('sample', name='demo_批内撞键.csv') }}">批内撞键.csv</a></li>
   <li><a href="{{ url_for('sample', name='demo_缺键值.csv') }}">缺键值.csv</a></li>
   <li><a href="{{ url_for('sample', name='demo_换键放行.csv') }}">换键放行.csv</a></li>
+</ul>
+<p class="muted">「行表改单连锁」专用四批（改一格桩号：解 A/B 旧冲突、又撞 C）：</p>
+<ul class="samples">
+  <li><a href="{{ url_for('sample', name='demo_连锁_甲批已入库.csv') }}">连锁_甲批已入库.csv</a></li>
+  <li><a href="{{ url_for('sample', name='demo_连锁_乙批撞甲.csv') }}">连锁_乙批撞甲.csv</a></li>
+  <li><a href="{{ url_for('sample', name='demo_连锁_丙批第三批.csv') }}">连锁_丙批第三批.csv</a></li>
+  <li><a href="{{ url_for('sample', name='demo_连锁_丁批缺日期.csv') }}">连锁_丁批缺日期.csv</a></li>
 </ul>
 {% endblock %}

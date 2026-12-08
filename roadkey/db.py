@@ -12,6 +12,8 @@ from . import keys
 
 MAX_KEY_COLUMNS = 8
 
+CHAIN_STATION_NAME = "示例站·桩号改单连锁"
+
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 
@@ -75,9 +77,10 @@ def get_db():
         path = current_app.config["DATABASE"]
         directory = os.path.dirname(os.path.abspath(path))
         os.makedirs(directory, exist_ok=True)
-        g.db = sqlite3.connect(path)
+        g.db = sqlite3.connect(path, timeout=10)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
+        g.db.execute("PRAGMA busy_timeout = 10000")
     return g.db
 
 
@@ -91,18 +94,54 @@ def init_db(seed=True):
     db = get_db()
     db.executescript(SCHEMA)
     db.commit()
-    if seed and db.execute("SELECT COUNT(*) FROM stations").fetchone()[0] == 0:
-        seed_demo(db)
+    if seed:
+        if db.execute("SELECT COUNT(*) FROM stations").fetchone()[0] == 0:
+            seed_demo(db)
+            db.commit()
+        # The cell-edit chain station is idempotent: existing volumes from
+        # earlier versions gain the walkthrough station on next startup.
+        seed_chain_station(db)
         db.commit()
 
 
 def log(db, station_id, kind, message, detail=None):
-    db.execute(
+    cur = db.execute(
         "INSERT INTO events (station_id, kind, message, detail, created_at) "
         "VALUES (?, ?, ?, ?, ?)",
         (station_id, kind, message,
          json.dumps(detail or {}, ensure_ascii=False), now()),
     )
+    return cur.lastrowid
+
+
+class CellError(ValueError):
+    """A cell-save request that must be reported to the inspector."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def current_version(station_id):
+    """Monotonic per-station sync version: the newest event id."""
+    db = get_db()
+    return db.execute(
+        "SELECT COALESCE(MAX(id), 0) FROM events WHERE station_id = ?",
+        (station_id,),
+    ).fetchone()[0]
+
+
+def events_since(station_id, version, limit=50):
+    """Station events newer than a page's base version (interleaved changes)."""
+    db = get_db()
+    if not version:
+        return []
+    rows = db.execute(
+        "SELECT id, kind, message, detail, created_at FROM events "
+        "WHERE station_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+        (station_id, int(version), limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 # ---------------------------------------------------------------- stations
@@ -579,6 +618,289 @@ def edit_row(station_id, row_id, column, value):
     db.commit()
 
 
+# ------------------------------------------------- inline cell save + diff
+
+def problem_pid(problem):
+    """Stable identity of a counterexample for client-side patch merging."""
+    if problem["kind"] == "missing":
+        row = problem["rows"][0]
+        return "missing:%s:%s" % (row.get("row_id"), ",".join(problem["columns"]))
+    key = "|".join(str(v) for v in (problem.get("key") or []))
+    rids = ",".join(
+        str(r.get("row_id"))
+        for r in sorted(problem["rows"], key=lambda r: r.get("row_id") or 0)
+    )
+    return "collision:%s:%s:%s" % (problem["scope"], key, rids)
+
+
+def public_problem(problem):
+    item = dict(problem)
+    item["pid"] = problem_pid(problem)
+    return item
+
+
+def _find_key_group_members(db, station_id, columns, value):
+    """Read only the rows that share one exact key tuple.
+
+    Key matching is pushed into SQLite via ``json_each`` with bound column
+    names and values, so a cell save does not have to load the whole station
+    table into the application: it reads the changed row plus just the
+    identifying details (id / batch / line) of the counterexample groups.
+    """
+    conditions = ["b.station_id = ?"]
+    params = [station_id]
+    for column, expected in zip(columns, value):
+        conditions.append(
+            "EXISTS (SELECT 1 FROM json_each(r.data) AS je "
+            "WHERE je.key = ? AND je.value = ?)"
+        )
+        params.extend([column, expected])
+    sql = (
+        "SELECT r.id AS id, r.batch_id AS batch_id, r.line_no AS line_no "
+        "FROM rows r JOIN batches b ON b.id = r.batch_id "
+        "WHERE " + " AND ".join(conditions) +
+        " ORDER BY r.batch_id, r.line_no"
+    )
+    try:
+        return [dict(row) for row in db.execute(sql, params).fetchall()]
+    except sqlite3.OperationalError as exc:
+        if "json_each" not in str(exc).lower() and "no such function: json" not in str(exc).lower():
+            raise
+        # Rare SQLite builds without JSON1: fall back to Python-side key
+        # filtering over this station's rows (correctness over narrow reads).
+        fallback = db.execute(
+            "SELECT r.id AS id, r.batch_id AS batch_id, r.line_no AS line_no, "
+            "r.data AS data FROM rows r JOIN batches b ON b.id = r.batch_id "
+            "WHERE b.station_id = ? ORDER BY r.batch_id, r.line_no",
+            (station_id,),
+        ).fetchall()
+        members = []
+        for row in fallback:
+            data = json.loads(row["data"])
+            if all(data.get(column) == expected
+                   for column, expected in zip(columns, value)):
+                members.append({"id": row["id"], "batch_id": row["batch_id"],
+                                "line_no": row["line_no"]})
+        return members
+
+
+def _problems_touching_row(db, station_id, ref, data, columns, stats=None):
+    """Counterexamples under ``columns`` that involve exactly one row.
+
+    A single cell edit can only change (a) this row's missing-key list and
+    (b) the one collision group its key tuple belongs to before/after the
+    edit.  Everything else is untouched and needs no re-reading.
+    """
+    problems = []
+    missing = [column for column in columns if data.get(column) is None]
+    if missing:
+        problems.append({
+            "kind": "missing", "scope": "row", "columns": missing, "key": None,
+            "rows": [{
+                "batch_id": ref["batch_id"],
+                "line_no": ref["line_no"],
+                "row_id": ref["id"],
+            }],
+        })
+    if columns and keys.has_all_values(data, columns):
+        value = keys.key_value(data, columns)
+        members = _find_key_group_members(db, station_id, columns, value)
+        if stats is not None:
+            stats["group_queries"] += 1
+            stats["group_rows"] += len(members)
+        if len(members) >= 2:
+            scope = "batch" if len({m["batch_id"] for m in members}) == 1 else "cross"
+            problems.append({
+                "kind": "collision",
+                "scope": scope,
+                "columns": [],
+                "key": list(value),
+                "rows": [{
+                    "batch_id": m["batch_id"],
+                    "line_no": m["line_no"],
+                    "row_id": m["id"],
+                } for m in members],
+            })
+    return problems
+
+
+def _coerce_int(value):
+    if value in (None, "", "null"):
+        return None
+    return int(value)
+
+
+def save_row_cell(station_id, row_id, column, value,
+                  base_version=None, base_key_id=None):
+    """Save one inline cell and return the affected counterexample patch.
+
+    The cell write is always last-write-wins: a stale page (others imported
+    batches, edited other rows or switched keys) is still allowed to save this
+    cell.  The response describes the counterexamples as they stand under the
+    *current* effective key at apply time; when the page base has drifted,
+    the full fresh problem list is returned so the page can catch up.
+
+    The UPDATE, event log and all reads of the affected groups run in one
+    ``BEGIN IMMEDIATE`` transaction; any failure rolls the correction and
+    its counterexample changes back together.
+    """
+    db = get_db()
+    station = get_station(station_id)
+    if station is None:
+        raise CellError("站点不存在", 404)
+    column = (column or "").strip()
+    if column not in station["headers"]:
+        raise CellError("列不属于该站点表头：" + str(column), 400)
+    try:
+        base_version = _coerce_int(base_version)
+        base_key_id = _coerce_int(base_key_id)
+    except (TypeError, ValueError):
+        raise CellError("版本参数有误", 400)
+    try:
+        row_id = int(row_id)
+    except (TypeError, ValueError):
+        raise CellError("行号参数有误", 400)
+
+    db.execute("BEGIN IMMEDIATE")
+    edit_event_id = None
+    try:
+        record = db.execute(
+            "SELECT r.id, r.batch_id, r.line_no, r.data, "
+            "b.status AS batch_status, b.station_id AS station_id "
+            "FROM rows r JOIN batches b ON b.id = r.batch_id WHERE r.id = ?",
+            (row_id,),
+        ).fetchone()
+        if record is None:
+            db.rollback()
+            raise CellError("行不存在", 404)
+        if record["station_id"] != station_id:
+            db.rollback()
+            raise CellError("该行不属于当前站点", 404)
+
+        old_data = json.loads(record["data"])
+        old_value = old_data.get(column)
+        new_value = keys.normalize_value(value)
+
+        # The effective key is read at apply time: a key switch by someone
+        # else between page load and save governs the returned examples.
+        active = active_keyset(station_id)
+        columns = active["columns"] if active else []
+        version_before = current_version(station_id)
+        stale = base_version is not None and base_version != version_before
+
+        stats = {"changed_row_reads": 1, "group_queries": 0, "group_rows": 0}
+        before = _problems_touching_row(
+            db, station_id, record, old_data, columns, stats)
+
+        changed = new_value != old_value
+        if changed:
+            new_data = dict(old_data)
+            new_data[column] = new_value
+            db.execute(
+                "UPDATE rows SET data = ? WHERE id = ?",
+                (json.dumps(new_data, ensure_ascii=False), row_id),
+            )
+            edit_event_id = log(
+                db, station_id, "cell_edit",
+                "行 %s 第 %d 行单元格「%s」更正：%s → %s" % (
+                    record["batch_id"], record["line_no"], column,
+                    old_value if old_value is not None else "（空）",
+                    new_value if new_value is not None else "（空）"),
+                {"row_id": row_id, "column": column,
+                 "old_value": old_value, "new_value": new_value,
+                 "base_version": base_version},
+            )
+        else:
+            new_data = old_data
+
+        after = before
+        if column in columns:
+            # Only a key column can move the row between key groups or change
+            # its missing-key list; re-read the affected group after write.
+            after = _problems_touching_row(
+                db, station_id, record, new_data, columns, stats)
+        new_version = current_version(station_id) if changed else version_before
+        db.commit()
+    except CellError:
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+    before_public = [public_problem(p) for p in before]
+    after_public = [public_problem(p) for p in after]
+    after_pids = {p["pid"] for p in after_public}
+    before_pids = {p["pid"] for p in before_public}
+    removed = [p for p in before_public if p["pid"] not in after_pids]
+    added = [p for p in after_public if p["pid"] not in before_pids]
+
+    drift = []
+    if base_version is not None:
+        drift = [e for e in events_since(station_id, base_version)
+                 if e["id"] != edit_event_id]
+    key_changed = (
+        base_key_id is not None
+        and (active["id"] if active else None) != base_key_id
+    )
+
+    # Fast path (page was in sync): the narrow patch is the exact delta.
+    # Drift or a key switch means the rendered panel may be stale for rows
+    # this edit did not touch, so return a full fresh snapshot instead.
+    full_problems = None
+    read_scope = "narrow:changed-row+affected-key-groups"
+    if stale or key_changed:
+        full = key_problems(station_id, columns) if columns else []
+        full_problems = [public_problem(p) for p in full]
+        read_scope = "full-recompute:drift-or-key-change"
+
+    return {
+        "ok": True,
+        "changed": changed,
+        "version": new_version,
+        "base_version": base_version,
+        "stale": stale,
+        "key_changed": key_changed,
+        "read_scope": read_scope,
+        "read_stats": stats,
+        "key": ({"id": active["id"], "columns": columns} if active else None),
+        "row": {
+            "id": row_id,
+            "batch_id": record["batch_id"],
+            "line_no": record["line_no"],
+            "status": record["batch_status"],
+            "data": new_data,
+        },
+        "edit": {"column": column, "old_value": old_value,
+                 "new_value": new_value},
+        "patch": {"replaced_pids": [p["pid"] for p in before_public],
+                  "problems": after_public},
+        "removed": removed,
+        "added": added,
+        "problems": full_problems,
+        "drift": drift,
+    }
+
+
+def rows_state(station_id):
+    """Full fresh rows + counterexamples for the explicit refresh action."""
+    station = get_station(station_id)
+    if station is None:
+        raise CellError("站点不存在", 404)
+    active = active_keyset(station_id)
+    columns = active["columns"] if active else []
+    problems = key_problems(station_id, columns) if columns else []
+    records = collect_rows(station_id)
+    return {
+        "version": current_version(station_id),
+        "key": ({"id": active["id"], "columns": columns} if active else None),
+        "problems": [public_problem(p) for p in problems],
+        "rows": [{
+            "id": r["id"], "batch_id": r["batch_id"], "line_no": r["line_no"],
+            "status": r["status"], "data": r["data"],
+        } for r in records],
+    }
+
+
 def search_minimal_keys(station_id):
     """Find every minimal key over in-stock + pending complete rows."""
     records = collect_rows(station_id)
@@ -685,3 +1007,86 @@ def seed_demo(db):
     log(db, station_id, "seed",
         "示例数据已载入：在库批 DEMO-A，跨批撞键批 DEMO-X，"
         "批内撞键批 DEMO-Y，缺键值批 DEMO-Z")
+
+
+# ------------------------------------------------- row-cell chain demo
+#
+# The headline chain lives on its own station so the original guided demo
+# (station 1) and its tests stay untouched.  Under the active key
+# (路线名称 + 起点桩号 + 验收日期):
+#   LINK-A (released) and LINK-B (pending) share (绕城高速, K10+000, 2026-05-01)
+#   -> original two-batch cross collision.
+#   LINK-C (released) owns (绕城高速, K12+000, 2026-05-01) -> the third batch.
+#   LINK-D (pending) is missing 验收日期 -> a missing-value counterexample.
+# Changing LINK-B's 起点桩号 K10+000 -> K12+000 on the rows page removes the
+# A/B collision and immediately creates a B/C collision.  Interleaved edits
+# (others moving LINK-C, receiving LINK-E, switching to the end-stake key)
+# are exercised by scripts/demo_row_flow.py.
+
+CHAIN_KEY = ["路线名称", "起点桩号", "验收日期"]
+CHAIN_BATCHES = [
+    ("LINK-A", "demo_连锁_甲批已入库.csv", "A", "released"),
+    ("LINK-B", "demo_连锁_乙批撞甲.csv", "B", "pending"),
+    ("LINK-C", "demo_连锁_丙批第三批.csv", "C", "released"),
+    ("LINK-D", "demo_连锁_丁批缺日期.csv", "D", "pending"),
+]
+CHAIN_ROWS = {
+    "A": [
+        ["绕城高速", "K10+000", "K11+000", "2026-05-01", "甲标", "李验收", "甲批原段"],
+    ],
+    "B": [
+        ["绕城高速", "K10+000", "K10+800", "2026-05-01", "乙标", "王验收", "与甲批同键"],
+    ],
+    "C": [
+        ["绕城高速", "K12+000", "K12+600", "2026-05-01", "丙标", "赵验收", "第三批"],
+    ],
+    "D": [
+        ["绕城高速", "K13+000", "K13+500", "", "丁标", "钱验收", "缺验收日期"],
+    ],
+}
+
+
+def seed_chain_station(db):
+    """Idempotently create the single-cell-edit chain demo station."""
+    existing = db.execute(
+        "SELECT id FROM stations WHERE name = ?", (CHAIN_STATION_NAME,)
+    ).fetchone()
+    if existing is not None:
+        return existing[0]
+    station_id = create_station(CHAIN_STATION_NAME, DEMO_HEADERS)
+    db.execute(
+        "INSERT INTO keysets (station_id, columns, status, note, created_at, activated_at) "
+        "VALUES (?, ?, 'active', ?, ?, ?)",
+        (station_id, json.dumps(CHAIN_KEY, ensure_ascii=False),
+         "桩号改单连锁演示键（与示例站同表头、同首键）", now(), now()),
+    )
+    for batch_id, filename, marker, status in CHAIN_BATCHES:
+        db.execute(
+            "INSERT INTO batches (id, station_id, filename, note, status, received_at) "
+            "VALUES (?, ?, ?, '', ?, ?)",
+            (batch_id, station_id, filename, status, now()),
+        )
+        for index, raw in enumerate(CHAIN_ROWS[marker]):
+            row = keys.normalize_row(DEMO_HEADERS, raw)
+            db.execute(
+                "INSERT INTO rows (batch_id, line_no, data) VALUES (?, ?, ?)",
+                (batch_id, 2 + index, json.dumps(row, ensure_ascii=False)),
+            )
+    for batch_id, _filename, _marker, _status in CHAIN_BATCHES[1:]:
+        reasons = gate_batch_reasons(db, station_id, batch_id)
+        db.execute("UPDATE batches SET note = ? WHERE id = ?",
+                   ("；".join(reasons), batch_id))
+    log(db, station_id, "seed_chain",
+        "桩号改单连锁演示站已载入：LINK-A/LINK-B 原两批撞键，"
+        "LINK-C 为第三批，LINK-D 缺验收日期；行表改 LINK-B 起点桩号即可演示连锁反例")
+    return station_id
+
+
+def get_station_by_name(name):
+    db = get_db()
+    row = db.execute("SELECT * FROM stations WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        return None
+    station = dict(row)
+    station["headers"] = json.loads(station["headers"])
+    return station

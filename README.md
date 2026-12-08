@@ -41,7 +41,50 @@ DATABASE=./data/roadkey.sqlite3 .venv/bin/python -m flask --app wsgi:app run --p
 - `/station/<id>/keys` 定键工作台：最小键搜索、勾选验键、登记候选、
   验数并切换、复验、键组历史
 - `/station/<id>/query` 按生效键或任一退役键查原行
-- `/station/<id>/rows` 全站行表、当前键反例、就地改单元格
+- `/station/<id>/rows` 全站行表、当前键反例、**点击单元格原地保存（AJAX）**：
+  保存后按提交时的生效键增量更新该行与受影响的缺值/撞键反例，撤下已解除冲突、列出新冲突；
+  他人收批/改别行/换键后本格仍可保存，过期页面会收到漂移事件与全量反例快照，也可点“刷新”对齐；
+  保存与刷新都不覆盖其他格未提交的输入；保存失败时改动与反例变化整体不生效，输入保留可重试。
+  未启用 JavaScript 时仍可用每行的传统表单整页提交。
+
+## 行表改单连锁演练（单格解旧撞、又撞第三批）
+
+首次启动会额外播种专用站 **“示例站·桩号改单连锁”**（station id 通常为 2），
+生效键与示例站相同：`路线名称 + 起点桩号 + 验收日期`。
+
+| 批次 | 状态 | 关键行（起点桩号 / 验收日期） | 角色 |
+| --- | --- | --- | --- |
+| `LINK-A` | 在库 | `K10+000` / `2026-05-01` | 原两批冲突的甲方 |
+| `LINK-B` | 待核 | `K10+000` / `2026-05-01` | 改一格的乙方 |
+| `LINK-C` | 在库 | `K12+000` / `2026-05-01` | 第三批 |
+| `LINK-D` | 待核 | 缺验收日期 | 缺值反例 |
+
+在 `/station/2/rows` 把 `LINK-B` 的**起点桩号** `K10+000` 改为 `K12+000` 保存：
+原 `LINK-A/LINK-B` 跨批撞键撤下，立即出现 `LINK-B/LINK-C` 新撞键。
+
+一键脚本驱动完整剧本（含交错更正、刷新保草稿、换键后仍可保存、失败重试，共 29 项断言）：
+
+```bash
+docker compose up --build          # 另开终端
+python3 scripts/demo_row_flow.py http://localhost:5000
+```
+
+脚本会依次：单格连锁改单 → 模拟他人改 `LINK-C`、收 `LINK-E` → 主页面刷新补齐 →
+过期版本保存 `LINK-D` 日期 → 他人切换到“终点桩号”键 → 旧页面仍保存 `LINK-A` 备注 →
+非法列 400 失败留输入、合法重试成功。想重看初始数据：`docker compose down -v` 后重新启动。
+
+### 行表单元格接口
+
+- `GET /station/<id>/rows`：服务端首屏（含引导 JSON `#rows-boot` 与 `rows.js`）。
+- `GET /station/<id>/rows/state`：全量版本、生效键、反例（带稳定 `pid`）与全部行，供“刷新”。
+- `POST /station/<id>/rows/cell`：JSON（或表单）`{row_id, column, value, base_version?, base_key_id?}`。
+  成功返回 `version`、当前 `key`、更新后的 `row`、窄读补丁 `patch`
+  （`replaced_pids` + `problems`）、`removed/added`、`stale/key_changed/drift`，
+  以及漂移/换键时的全量 `problems` 与 `read_scope`。非法列/跨站行返回 4xx JSON 且不写库。
+- 旧表单路由 `POST /station/<id>/row/<row_id>/edit` 保留（无脚本降级与既有测试使用）。
+
+一致性快路径只读取改单行与新旧键组成员明细（SQL 内以 `json_each` 按绑定列名/键值匹配）；
+检测到页面版本漂移或生效键变化时才做全量反例重算，并把事件列表回给页面提示。
 
 ## 样例
 
@@ -55,6 +98,9 @@ DATABASE=./data/roadkey.sqlite3 .venv/bin/python -m flask --app wsgi:app run --p
 | `demo_缺键值.csv` | 缺少“验收日期” |
 | `demo_换键放行.csv` | 旧键下撞键待核；换到“路线名称+起点桩号+终点桩号”后放行 |
 
+连锁改单站另有四个样例：`demo_连锁_甲批已入库.csv`、`demo_连锁_乙批撞甲.csv`、
+`demo_连锁_丙批第三批.csv`、`demo_连锁_丁批缺日期.csv`，内容与连锁站播种行逐格一致（有测试断言）。
+
 ## 测试
 
 ```bash
@@ -63,7 +109,11 @@ DATABASE=./data/roadkey.sqlite3 .venv/bin/python -m flask --app wsgi:app run --p
 
 `tests/test_keys.py` 覆盖键的纯逻辑（缺值、唯一、最小性、8 列上限）；
 `tests/test_app.py` 覆盖入库判定、改键切换、放行待核批、旧键查询、复验失败不动键、
-跨站编辑保护等。
+跨站编辑保护等；`tests/test_row_cells.py` 覆盖行表单格保存的连锁反例、窄读补丁、
+交错漂移（他人改行/收批/换键）仍可保存、失败原子性、JSON/表单 HTTP 契约与 `rows.js` 语法检查。
+`scripts/demo_row_flow.py` 是针对运行中服务的端到端剧本（自带 29 项断言）；
+前端交互（点击编辑、补丁渲染、刷新/保存保留草稿、失败留输入重试、回车/Esc）
+已用 jsdom 装载真实 `static/rows.js` 对运行中的服务实测 18 项全部通过（结果见 `DELIVERY.md`）。
 
 ## 已知边界
 

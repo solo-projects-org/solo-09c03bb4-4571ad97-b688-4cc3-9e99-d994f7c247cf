@@ -50,8 +50,33 @@
 </section>
 
 <section class="card">
-  <h2>6. 用样例文件自测</h2>
+  <h2>6. 行表改单：解开两批冲突，又撞第三批（新增）</h2>
+  <p>启动后另有专用站 <b>“{{ chain.name if chain else '示例站·桩号改单连锁' }}”</b>
+     （表头与示例站相同，生效键仍是“路线名称 + 起点桩号 + 验收日期”）：</p>
+  <ul>
+    <li><code>LINK-A</code>（在库）与 <code>LINK-B</code>（待核）同为
+        <code>绕城高速 | K10+000 | 2026-05-01</code>，构成<b>原两批跨批撞键</b>；</li>
+    <li><code>LINK-C</code>（在库，第三批）占着
+        <code>绕城高速 | K12+000 | 2026-05-01</code>；</li>
+    <li><code>LINK-D</code>（待核）缺“验收日期”，是缺值反例。</li>
+  </ul>
+  <p>{% if chain %}打开<a class="button" href="{{ url_for('rows', station_id=chain.id) }}">连锁站 · 行与反例</a>{% else %}打开连锁站“行与反例”{% endif %}：
+     点击 <code>LINK-B</code> 行的“起点桩号”单元格，把 <code>K10+000</code> 改成 <code>K12+000</code>，点“保存”（或回车）。
+     页面不跳转：该行立即更新；原 <code>LINK-A/LINK-B</code> 冲突从面板撤下，同时列出新的
+     <code>LINK-B/LINK-C</code> 撞键；顶部提示“撤下…新出现…”。保存走窄读：只读改单行与新旧键组所需明细。</p>
+  <p>想自动演练<b>交错更正</b>（他人改别行、收新批、换键，以及过期页面仍可保存、刷新保留草稿、失败重试），
+     在宿主机运行：</p>
+  <p><code>python3 scripts/demo_row_flow.py http://localhost:5000</code></p>
+  <p class="muted">脚本驱动的完整剧本见仓库 <code>scripts/demo_row_flow.py</code>；想重看初始场景：<code>docker compose down -v &amp;&amp; docker compose up --build</code>。</p>
+</section>
+
+<section class="card">
+  <h2>7. 用样例文件自测</h2>
   <p>在示例站首页选择对应 CSV 导入，批号留空即可。表头与站点一致才会被接收；
-     脏数据同样会给出批号、行号级反例。</p>
+     脏数据同样会给出批号、行号级反例。连锁站另有
+     <a href="{{ url_for('sample', name='demo_连锁_甲批已入库.csv') }}">甲批</a>、
+     <a href="{{ url_for('sample', name='demo_连锁_乙批撞甲.csv') }}">乙批</a>、
+     <a href="{{ url_for('sample', name='demo_连锁_丙批第三批.csv') }}">丙批</a>、
+     <a href="{{ url_for('sample', name='demo_连锁_丁批缺日期.csv') }}">丁批</a> 四个样例。</p>
 </section>
 {% endblock %}

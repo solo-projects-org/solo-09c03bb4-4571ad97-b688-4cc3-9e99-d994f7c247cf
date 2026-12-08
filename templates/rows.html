@@ -2,54 +2,97 @@
 {% block title %}行与反例 · {{ station.name }}{% endblock %}
 {% block content %}
 <h1>行与反例 · {{ station.name }}</h1>
-<p class="lead">这里是全站原始行。生效键下的缺值和撞键反例列出批号与行号；可在此改单元格数值，然后到定键工作台复验。</p>
+<p class="lead">这里是全站原始行。<b>点任意单元格即可在原页改一格并保存</b>：
+保存后按<b>提交时的生效键</b>即时更新该行与相关缺值、撞键反例——已解除的冲突撤下，新冲突列出。
+他人同时收批、改别行或换键也不会挡住本格保存；未提交的输入在保存与刷新时都保留。</p>
 
-{% if active %}
-<h2>生效键 <code>{{ active.columns|join(' + ') }}</code> 的反例</h2>
-{% if problems %}
-<table>
-  <thead><tr><th>类型</th><th>位置</th><th>键值 / 缺失列</th></tr></thead>
-  <tbody>
-  {% for problem in problems %}
-    <tr>
-      <td>{% if problem.kind == 'missing' %}缺值{% else %}{{ '批内撞键' if problem.scope == 'batch' else '跨批撞键' }}{% endif %}</td>
-      <td>{% for r in problem.rows %}批 <code>{{ r.batch_id }}</code> 第 {{ r.line_no }} 行{% if not loop.last %}；{% endif %}{% endfor %}</td>
-      <td>{% if problem.kind == 'missing' %}缺 {{ problem.columns|join('、') }}{% else %}<code>{{ problem.key|join(' | ') }}</code>{% endif %}</td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
-{% else %}
-<p class="muted">当前无缺值或撞键。</p>
-{% endif %}
-{% else %}
-<p class="warn">尚未定键。</p>
-{% endif %}
+<div class="sync-bar card">
+  <div>
+    生效键 <code id="active-key-columns">{% if active %}{{ active.columns|join(' + ') }}{% else %}（尚未定键）{% endif %}</code>
+    <span class="small muted" id="key-id-line">{% if active %}键组 #{{ active.id }}{% endif %}</span>
+  </div>
+  <div class="sync-actions">
+    <span id="sync-status" class="small muted">页面版本 v{{ boot_state.version }}</span>
+    <button type="button" id="refresh-problems" class="button ghost small">刷新反例与行表</button>
+  </div>
+</div>
 
-<h2>全部行</h2>
-<table class="rows">
+<div id="drift-banner" class="drift-banner" hidden>
+  <div id="drift-text"></div>
+  <div class="drift-actions">
+    <button type="button" class="small ghost" id="drift-refresh">刷新整表对齐</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<section id="problem-panel" data-version="{{ boot_state.version }}">
+  <h2>生效键下的缺值 / 撞键反例 <span class="small muted" id="problem-count"></span></h2>
+  {% if active %}
+  <table id="problem-table">
+    <thead><tr><th>类型</th><th>位置</th><th>键值 / 缺失列</th></tr></thead>
+    <tbody id="problem-tbody">
+    {% for problem in problems %}
+      <tr data-pid="{{ problem.pid if problem.pid is defined else '' }}">
+        <td>{% if problem.kind == 'missing' %}缺值{% else %}{{ '批内撞键' if problem.scope == 'batch' else '跨批撞键' }}{% endif %}</td>
+        <td>{% for r in problem.rows %}批 <code>{{ r.batch_id }}</code> 第 {{ r.line_no }} 行{% if not loop.last %}；{% endif %}{% endfor %}</td>
+        <td>{% if problem.kind == 'missing' %}缺 {{ problem.columns|join('、') }}{% else %}<code>{{ problem.key|join(' | ') }}</code>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p id="problem-empty" class="muted" {% if problems %}hidden{% endif %}>当前无缺值或撞键。</p>
+  {% else %}
+  <p class="warn">尚未定键：单元格仍可保存，但没有生效键可核对反例；请到<a href="{{ url_for('key_lab', station_id=station.id) }}">定键工作台</a>定键。</p>
+  {% endif %}
+</section>
+
+<h2>全部行（点击单元格改一格）</h2>
+<div class="table-wrap">
+<table class="rows" id="rows-table" data-station-id="{{ station.id }}">
   <thead>
-    <tr><th>批</th><th>行号</th><th>状态</th>{% for column in station.headers %}<th>{{ column }}</th>{% endfor %}<th>改单元格</th></tr>
+    <tr><th>批</th><th>行号</th><th>状态</th>{% for column in station.headers %}<th>{{ column }}</th>{% endfor %}</tr>
   </thead>
   <tbody>
   {% for record in records %}
-    <tr>
+    <tr data-row-id="{{ record.id }}">
       <td><code>{{ record.batch_id }}</code></td>
       <td>{{ record.line_no }}</td>
       <td><span class="badge {{ record.status }}">{{ '在库' if record.status == 'released' else '待核' }}</span></td>
       {% for column in station.headers %}
-        <td>{% if record.data.get(column) is none %}<span class="missing">（空）</span>{% else %}{{ record.data.get(column) }}{% endif %}</td>
+        {% set cell_value = record.data.get(column) %}
+        <td class="cell editable"
+            data-row-id="{{ record.id }}"
+            data-column="{{ column }}"
+            data-value="{{ cell_value if cell_value is not none else '' }}"
+            tabindex="0"
+            role="button"
+            aria-label="编辑 {{ record.batch_id }} 第 {{ record.line_no }} 行的 {{ column }}">
+          <span class="cell-text">{% if cell_value is none %}<span class="missing">（空）</span>{% else %}{{ cell_value }}{% endif %}</span><span class="cell-pencil" aria-hidden="true">✎</span>
+        </td>
       {% endfor %}
-      <td>
-        <form method="post" action="{{ url_for('edit_row', station_id=station.id, row_id=record.id) }}" class="inline edit">
-          <select name="column">{% for column in station.headers %}<option>{{ column }}</option>{% endfor %}</select>
-          <input name="value" placeholder="新值" size="6">
-          <button type="submit" class="small ghost">改</button>
-        </form>
-      </td>
     </tr>
   {% endfor %}
   </tbody>
 </table>
-<p class="muted">改值只动数据，不动生效键与供数范围；改动后应到定键工作台复验，失败则沿用原键和供数范围。</p>
+</div>
+
+<noscript>
+  <p class="warn">未启用 JavaScript：下面保留传统整表表单，改单元格后整页提交、跳转回行表。</p>
+  <h2>传统方式改单元格（无脚本）</h2>
+  {% for record in records %}
+  <form method="post" action="{{ url_for('edit_row', station_id=station.id, row_id=record.id) }}" class="card inline edit">
+    <strong><code>{{ record.batch_id }}</code> 第 {{ record.line_no }} 行</strong>
+    <select name="column">{% for column in station.headers %}<option>{{ column }}</option>{% endfor %}</select>
+    <input name="value" placeholder="新值" size="8">
+    <button type="submit" class="small ghost">保存</button>
+  </form>
+  {% endfor %}
+</noscript>
+
+<p class="muted">改值只动数据，不动生效键与供数范围；反例面板按当前生效键即时重算受影响部分。
+需要全量对齐时用「刷新反例与行表」；到定键工作台复验/换键的既有流程仍然保留。</p>
+
+<script type="application/json" id="rows-boot">{{ boot_state|tojson }}</script>
+<script src="{{ url_for('static', filename='rows.js') }}" defer></script>
 {% endblock %}
